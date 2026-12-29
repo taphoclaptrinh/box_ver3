@@ -93,6 +93,30 @@ def _prompt_secret(prompt_text):
         return input(prompt_text).strip()
 
 
+def _gui_prompt_password(title: str, prompt_text: str):
+    """Hiển thị hộp thoại nhập mật khẩu khi chạy không có console (--windowed)."""
+    from tkinter import simpledialog, messagebox
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        for _ in range(3):
+            pw = simpledialog.askstring(title, prompt_text, show="*", parent=root)
+            if pw is None:
+                return None
+            pw = pw.strip()
+            if not pw:
+                continue
+            try:
+                return decrypt_key(ENCRYPTED_API_KEY, pw)
+            except ValueError as e:
+                messagebox.showerror(title, str(e), parent=root)
+        messagebox.showerror(title, "Sai mật khẩu quá 3 lần.", parent=root)
+        raise ValueError("Sai mật khẩu quá 3 lần.")
+    finally:
+        root.destroy()
+
+
 def _load_api_key(interactive: bool = False):
     for env_name in ("GEMINI_API_KEY", "K"):
         val = os.environ.get(env_name, "").strip()
@@ -115,6 +139,11 @@ def _load_api_key(interactive: bool = False):
                 except ValueError as e:
                     print(e)
             raise ValueError("Sai mật khẩu quá 3 lần.")
+        if interactive:
+            res = _gui_prompt_password("Box", "Nhập mật khẩu:")
+            if res:
+                return res
+            raise ValueError("Đã hủy nhập mật khẩu.")
     if interactive and sys.stdin and sys.stdin.isatty():
         return input("GEMINI_API_KEY: ").strip()
     return ""
