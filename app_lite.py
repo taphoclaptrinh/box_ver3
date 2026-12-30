@@ -37,6 +37,7 @@ import keyboard
 #   - hoặc chạy --encrypt --save để tạo key mã hóa rồi DÁN vào đây
 #     (nhớ chia sẻ script CÙNG với mật khẩu giải mã)
 ENCRYPTED_API_KEY = "sL8eQHpYb-e09vJKwGfesJroWfNG37TbMl45IMx8WI5xXaN4T5QmV_6xvA0dPrEX78TRMqnu93hDhXPOhkMAjSfFQvVgd98Izh4ptTEq1kRPMs5Thsgpjfl6hQVyG9DasRZ7FEA="   # tạo bằng: python app_lite.py --encrypt --save
+ENCRYPTED_BACKUP_KEY = "SB9MC7o1qROa8afwNkSaD0E7K7sulHprmJ0gVPMH6vFojJO0jzO4Ly8stGL8zh6mIIDwTxk-6xI3PFrQKAdHowgO6ArQtikRX7gai9VowvP3aO2ol5QRISF_b5YLrUKthvGmEPn2ceApNYztK9KjFJQw3wR80OBCLw=="
 
 
 def _keystream(enc_key: bytes, length: int) -> bytes:
@@ -249,9 +250,14 @@ MODEL = "gemini-3.5-flash-lite"
 FALLBACK_MODELS = ["gemini-3.1-flash-lite"]
 # API dự phòng chuẩn OpenAI-compatible (OpenRouter / OpenAI / Groq / Ollama...)
 # Có thể điền trực tiếp hoặc truyền qua env / .env: BACKUP_API_URL, BACKUP_API_KEY, BACKUP_MODEL (hoặc OPENROUTER_API_KEY / OPENAI_API_KEY)
-BACKUP_API_URL = ""
+BACKUP_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 BACKUP_API_KEY = ""
-BACKUP_MODEL = ""
+BACKUP_MODEL = "google/gemma-4-31b-it:free"
+BACKUP_FALLBACK_MODELS = [
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "openrouter/free",
+]
 THINKING_LEVEL = "LOW"        # "LOW" cân bằng tốc độ + độ chính xác; "MINIMAL" nhanh hơn nữa
 API_TIMEOUT_SEC = 15
 IMG_MAX_SIDE = 1280
@@ -531,19 +537,20 @@ NGUYÊN TẮC:
 
 
 def _load_backup_config():
-    """Trả về (url, api_key, model) cho API dự phòng chuẩn OpenAI-compatible nếu có."""
+    """Trả về (url, api_key, models) cho API dự phòng chuẩn OpenAI-compatible nếu có."""
     url = _get_cfg_var("BACKUP_API_URL", BACKUP_API_URL)
     key = _get_cfg_var("BACKUP_API_KEY", BACKUP_API_KEY)
     model = _get_cfg_var("BACKUP_MODEL", BACKUP_MODEL)
-    if key and url and model:
-        return url, key, model
+    models = [model] + [m for m in BACKUP_FALLBACK_MODELS if m != model] if model else list(BACKUP_FALLBACK_MODELS)
+    if key and url and models:
+        return url, key, models
 
     or_key = _get_cfg_var("OPENROUTER_API_KEY")
     if or_key:
         return (
             url or "https://openrouter.ai/api/v1/chat/completions",
             or_key,
-            model or "openai/gpt-4o-mini",
+            models or ["google/gemma-4-31b-it:free", "openrouter/free"],
         )
 
     oa_key = _get_cfg_var("OPENAI_API_KEY")
@@ -551,9 +558,21 @@ def _load_backup_config():
         return (
             url or "https://api.openai.com/v1/chat/completions",
             oa_key,
-            model or "gpt-4o-mini",
+            [_get_cfg_var("BACKUP_MODEL") or "gpt-4o-mini"],
         )
-    return "", "", ""
+
+    if ENCRYPTED_BACKUP_KEY:
+        pw = os.environ.get("P", "").strip()
+        if pw:
+            try:
+                return (
+                    url or "https://openrouter.ai/api/v1/chat/completions",
+                    decrypt_key(ENCRYPTED_BACKUP_KEY, pw),
+                    models,
+                )
+            except ValueError:
+                pass
+    return "", "", []
 
 
 def _gemini_to_openai_messages(contents):
@@ -581,46 +600,59 @@ def _gemini_to_openai_messages(contents):
     return messages
 
 
-def stream_openai_compat(url, api_key, model, contents, cancel_event=None, on_chunk=None):
-    """Gọi endpoint chuẩn OpenAI Chat Completions SSE (OpenRouter / OpenAI / Groq / Ollama)."""
-    payload = json.dumps({
-        "model": model,
-        "messages": _gemini_to_openai_messages(contents),
-        "temperature": 0.0,
-        "stream": True,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    emitted = []
-    try:
-        with urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC) as resp:
-            for raw in resp:
-                if cancel_event and cancel_event.is_set():
-                    return ""
-                line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if not data or data == "[DONE]":
-                    continue
-                obj = json.loads(data)
-                for choice in obj.get("choices") or []:
-                    delta = (choice.get("delta") or {}).get("content")
-                    if delta:
-                        emitted.append(delta)
-                        if on_chunk:
-                            on_chunk(delta)
-        return "".join(emitted)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")[:200]
-        raise RuntimeError(f"Backup HTTP {e.code}: {body}")
+def stream_openai_compat(url, api_key, models, contents, cancel_event=None, on_chunk=None):
+    """Gọi endpoint chuẩn OpenAI Chat Completions SSE với fallback giữa các model dự phòng."""
+    if isinstance(models, str):
+        models = [models]
+    messages = _gemini_to_openai_messages(contents)
+    last_err = None
+
+    for idx, model in enumerate(models):
+        payload = json.dumps({
+            "model": model,
+            "messages": messages,
+            "temperature": 0.0,
+            "stream": True,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        emitted = []
+        try:
+            with urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC) as resp:
+                for raw in resp:
+                    if cancel_event and cancel_event.is_set():
+                        return ""
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    obj = json.loads(data)
+                    for choice in obj.get("choices") or []:
+                        delta = (choice.get("delta") or {}).get("content")
+                        if delta:
+                            emitted.append(delta)
+                            if on_chunk:
+                                on_chunk(delta)
+            return "".join(emitted)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:200]
+            last_err = RuntimeError(f"Backup HTTP {e.code}: {body}")
+        except Exception as e:
+            last_err = e
+
+        if (cancel_event and cancel_event.is_set()) or emitted or idx == len(models) - 1:
+            raise last_err
+
+    raise last_err
 
 
 def stream_gemini(api_key, contents, cancel_event=None, on_chunk=None):
