@@ -72,8 +72,9 @@ def decrypt_key(token: str, password: str) -> str:
     return pt.decode("utf-8")
 
 
-def _read_dotenv_key():
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+def _read_dotenv_var(var_name: str) -> str:
+    base_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+    env_path = os.path.join(base_dir, ".env")
     if os.path.exists(env_path):
         with open(env_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -81,9 +82,18 @@ def _read_dotenv_key():
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                if k.strip() == "GEMINI_API_KEY":
+                if k.strip() == var_name:
                     return v.strip().strip('"').strip("'")
     return ""
+
+
+def _read_dotenv_key():
+    return _read_dotenv_var("GEMINI_API_KEY")
+
+
+def _get_cfg_var(name: str, default: str = "") -> str:
+    val = os.environ.get(name, "").strip()
+    return val if val else (_read_dotenv_var(name) or default)
 
 
 def _prompt_secret(prompt_text):
@@ -237,6 +247,11 @@ def _cli_encrypt(save: bool = False):
 API_KEY = _load_api_key(interactive=False)
 MODEL = "gemini-3.5-flash-lite"
 FALLBACK_MODELS = ["gemini-3.1-flash-lite"]
+# API dự phòng chuẩn OpenAI-compatible (OpenRouter / OpenAI / Groq / Ollama...)
+# Có thể điền trực tiếp hoặc truyền qua env / .env: BACKUP_API_URL, BACKUP_API_KEY, BACKUP_MODEL (hoặc OPENROUTER_API_KEY / OPENAI_API_KEY)
+BACKUP_API_URL = ""
+BACKUP_API_KEY = ""
+BACKUP_MODEL = ""
 THINKING_LEVEL = "LOW"        # "LOW" cân bằng tốc độ + độ chính xác; "MINIMAL" nhanh hơn nữa
 API_TIMEOUT_SEC = 15
 IMG_MAX_SIDE = 1280
@@ -515,9 +530,105 @@ NGUYÊN TẮC:
 """
 
 
+def _load_backup_config():
+    """Trả về (url, api_key, model) cho API dự phòng chuẩn OpenAI-compatible nếu có."""
+    url = _get_cfg_var("BACKUP_API_URL", BACKUP_API_URL)
+    key = _get_cfg_var("BACKUP_API_KEY", BACKUP_API_KEY)
+    model = _get_cfg_var("BACKUP_MODEL", BACKUP_MODEL)
+    if key and url and model:
+        return url, key, model
+
+    or_key = _get_cfg_var("OPENROUTER_API_KEY")
+    if or_key:
+        return (
+            url or "https://openrouter.ai/api/v1/chat/completions",
+            or_key,
+            model or "openai/gpt-4o-mini",
+        )
+
+    oa_key = _get_cfg_var("OPENAI_API_KEY")
+    if oa_key:
+        return (
+            url or "https://api.openai.com/v1/chat/completions",
+            oa_key,
+            model or "gpt-4o-mini",
+        )
+    return "", "", ""
+
+
+def _gemini_to_openai_messages(contents):
+    """Chuyển cấu trúc contents của Gemini (text + inlineData) sang OpenAI messages."""
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for item in contents:
+        role = "assistant" if item.get("role") == "model" else "user"
+        parts = item.get("parts") or []
+        if role == "assistant" or all("text" in p and "inlineData" not in p for p in parts):
+            text = "\n".join(p.get("text", "") for p in parts if p.get("text"))
+            messages.append({"role": role, "content": text})
+        else:
+            oai_parts = []
+            for p in parts:
+                if "inlineData" in p:
+                    mime = p["inlineData"].get("mimeType", "image/jpeg")
+                    data = p["inlineData"].get("data", "")
+                    oai_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{data}"},
+                    })
+                elif p.get("text"):
+                    oai_parts.append({"type": "text", "text": p["text"]})
+            messages.append({"role": role, "content": oai_parts})
+    return messages
+
+
+def stream_openai_compat(url, api_key, model, contents, cancel_event=None, on_chunk=None):
+    """Gọi endpoint chuẩn OpenAI Chat Completions SSE (OpenRouter / OpenAI / Groq / Ollama)."""
+    payload = json.dumps({
+        "model": model,
+        "messages": _gemini_to_openai_messages(contents),
+        "temperature": 0.0,
+        "stream": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    emitted = []
+    try:
+        with urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC) as resp:
+            for raw in resp:
+                if cancel_event and cancel_event.is_set():
+                    return ""
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                obj = json.loads(data)
+                for choice in obj.get("choices") or []:
+                    delta = (choice.get("delta") or {}).get("content")
+                    if delta:
+                        emitted.append(delta)
+                        if on_chunk:
+                            on_chunk(delta)
+        return "".join(emitted)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:200]
+        raise RuntimeError(f"Backup HTTP {e.code}: {body}")
+
+
 def stream_gemini(api_key, contents, cancel_event=None, on_chunk=None):
-    """Gọi Gemini REST SSE với fallback tự động nếu lỗi trước khi nhận được chữ."""
+    """Gọi Gemini REST SSE với fallback tự động giữa các model và sang API dự phòng."""
+    backup_url, backup_key, backup_model = _load_backup_config()
     if not api_key:
+        if backup_url and backup_key and backup_model:
+            return stream_openai_compat(backup_url, backup_key, backup_model, contents, cancel_event, on_chunk)
         raise RuntimeError("Chưa có GEMINI_API_KEY (truyền qua $env:K, $env:GEMINI_API_KEY hoặc .env).")
 
     gen_cfg = {"temperature": 0.0}
@@ -573,7 +684,11 @@ def stream_gemini(api_key, contents, cancel_event=None, on_chunk=None):
         except Exception as e:
             last_err = e
 
-        if (cancel_event and cancel_event.is_set()) or emitted or idx == len(models_to_try) - 1:
+        if (cancel_event and cancel_event.is_set()) or emitted:
+            raise last_err
+        if idx == len(models_to_try) - 1:
+            if backup_url and backup_key and backup_model:
+                return stream_openai_compat(backup_url, backup_key, backup_model, contents, cancel_event, on_chunk)
             raise last_err
 
     raise last_err
@@ -1086,13 +1201,13 @@ if __name__ == "__main__":
     if "--encrypt" in sys.argv:
         _cli_encrypt(save="--save" in sys.argv)
         sys.exit(0)
-    if not API_KEY:
+    if not API_KEY and not _load_backup_config()[1]:
         try:
             API_KEY = _load_api_key(interactive=True)
         except ValueError as e:
             print(e)
             sys.exit(1)
-    if not API_KEY:
+    if not API_KEY and not _load_backup_config()[1]:
         print("Chưa có GEMINI_API_KEY.")
         sys.exit(1)
     AnswerBox().run()
