@@ -94,27 +94,67 @@ def _prompt_secret(prompt_text):
 
 
 def _gui_prompt_password(title: str, prompt_text: str):
-    """Hiển thị hộp thoại nhập mật khẩu khi chạy không có console (--windowed)."""
-    from tkinter import simpledialog, messagebox
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    try:
-        for _ in range(3):
-            pw = simpledialog.askstring(title, prompt_text, show="*", parent=root)
-            if pw is None:
-                return None
-            pw = pw.strip()
-            if not pw:
-                continue
-            try:
-                return decrypt_key(ENCRYPTED_API_KEY, pw)
-            except ValueError as e:
-                messagebox.showerror(title, str(e), parent=root)
-        messagebox.showerror(title, "Sai mật khẩu quá 3 lần.", parent=root)
-        raise ValueError("Sai mật khẩu quá 3 lần.")
-    finally:
-        root.destroy()
+    """Hiển thị cửa sổ nhập mật khẩu nổi trên cùng, căn giữa màn hình."""
+    from tkinter import messagebox
+    for _ in range(3):
+        result = {"pw": None}
+        win = tk.Tk()
+        win.title(title)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+
+        w, h = 320, 130
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+
+        tk.Label(win, text=prompt_text, anchor="w").pack(fill="x", padx=16, pady=(14, 4))
+        entry = tk.Entry(win, show="*", width=36)
+        entry.pack(padx=16, pady=(0, 12))
+
+        btn_frame = tk.Frame(win)
+        btn_frame.pack(pady=(0, 10))
+
+        def on_ok(_event=None):
+            result["pw"] = entry.get()
+            win.destroy()
+
+        def on_cancel(_event=None):
+            result["pw"] = None
+            win.destroy()
+
+        tk.Button(btn_frame, text="OK", width=10, command=on_ok).pack(side="left", padx=6)
+        tk.Button(btn_frame, text="Hủy", width=10, command=on_cancel).pack(side="left", padx=6)
+        win.bind("<Return>", on_ok)
+        win.bind("<Escape>", on_cancel)
+        win.protocol("WM_DELETE_WINDOW", on_cancel)
+
+        win.update_idletasks()
+        win.deiconify()
+        win.lift()
+        win.focus_force()
+        entry.focus_set()
+        win.mainloop()
+
+        pw = result["pw"]
+        if pw is None:
+            return None
+        pw = pw.strip()
+        if not pw:
+            continue
+        try:
+            return decrypt_key(ENCRYPTED_API_KEY, pw)
+        except ValueError as e:
+            err_root = tk.Tk()
+            err_root.withdraw()
+            err_root.attributes("-topmost", True)
+            messagebox.showerror(title, str(e), parent=err_root)
+            err_root.destroy()
+    err_root = tk.Tk()
+    err_root.withdraw()
+    err_root.attributes("-topmost", True)
+    messagebox.showerror(title, "Sai mật khẩu quá 3 lần.", parent=err_root)
+    err_root.destroy()
+    raise ValueError("Sai mật khẩu quá 3 lần.")
 
 
 def _load_api_key(interactive: bool = False):
